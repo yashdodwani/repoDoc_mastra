@@ -15,7 +15,7 @@ import asyncio
 import json
 import httpx
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 
 from models import Analysis, AnalysisCreate, Settings
@@ -24,6 +24,9 @@ from telegram_service import TelegramService
 from github_service import GitHubService
 from watcher_service import WatcherService
 import guardrails_service as gs_mod
+from qdrant_service import get_guardrails, get_rules_for_cli, init_collections
+from enkrypt_service import validate
+import uuid
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -44,6 +47,11 @@ api_router = APIRouter(prefix="/api")
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
 
 async def get_current_user(token: str = Depends(oauth2_scheme)):
     credentials_exception = HTTPException(
@@ -176,6 +184,7 @@ async def _agent_runner(analysis_id: str, repo_url: str, target_branch: Optional
         target_branch=target_branch,
         seed_bugs=seed_bugs,
         watch_event_id=watch_event_id,
+        org_id=user_id,
     )
 
 
@@ -211,6 +220,12 @@ async def init_services():
         _watcher_task = asyncio.create_task(
             watcher_svc.start(db, _agent_runner, get_llm_key)
         )
+
+    # Initialize Qdrant collections
+    try:
+        await init_collections()
+    except Exception as e:
+        logger.warning("Qdrant initialization failed: %s", e)
 
 
 async def trigger_analysis_from_telegram(repo_url: str, chat_id: str):
@@ -628,6 +643,110 @@ async def list_watch_events(watched_repo_id: Optional[str] = None, limit: int = 
         q["watched_repo_id"] = watched_repo_id
     docs = await db.watch_events.find(q, {"_id": 0}).sort("created_at", -1).to_list(limit)
     return docs
+
+
+# ── New API Endpoints for CLI & Dashboard ──────────────────────────────────────
+
+@api_router.get("/v1/rules/{org_id}")
+async def get_rules(org_id: str):
+    """Fetch guardrail profile for CLI from Qdrant."""
+    try:
+        rules = await get_rules_for_cli(org_id)
+        return {"org_id": org_id, "rules": rules}
+    except Exception as e:
+        logger.error(f"Failed to fetch rules for org {org_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@api_router.post("/v1/validate")
+async def validate_diff(body: dict):
+    """Receive diff from CLI, run Enkrypt AI validation, return result."""
+    diff = body.get("diff", "")
+    org_id = body.get("org_id", "")
+    
+    if not diff:
+        raise HTTPException(status_code=400, detail="diff is required")
+    if not org_id:
+        raise HTTPException(status_code=400, detail="org_id is required")
+    
+    result = await validate(diff, org_id)
+    return result
+
+
+@api_router.get("/v1/stats/{org_id}")
+async def get_stats(org_id: str):
+    """Return agent history stats for dashboard."""
+    try:
+        analyses = await db.analyses.find({"user_id": org_id}, {"_id": 0}).to_list(1000)
+        
+        total = len(analyses)
+        completed = sum(1 for a in analyses if a.get("status") == "completed")
+        failed = sum(1 for a in analyses if a.get("status") == "failed")
+        running = total - completed - failed
+        
+        bugs_total = sum(len(a.get("bugs") or []) for a in analyses)
+        fixes_total = sum(1 for a in analyses for f in (a.get("fixes") or []) if f.get("verified"))
+        prs_total = sum(1 for a in analyses if a.get("pr_url"))
+        
+        # Recent activity
+        recent = sorted(analyses, key=lambda x: x.get("created_at", ""), reverse=True)[:10]
+        
+        return {
+            "org_id": org_id,
+            "total_analyses": total,
+            "completed": completed,
+            "failed": failed,
+            "running": running,
+            "bugs_found": bugs_total,
+            "fixes_applied": fixes_total,
+            "prs_created": prs_total,
+            "recent_activity": [
+                {
+                    "id": a.get("id"),
+                    "repo_name": a.get("repo_name"),
+                    "status": a.get("status"),
+                    "created_at": a.get("created_at"),
+                    "bugs": len(a.get("bugs") or []),
+                    "fixes": sum(1 for f in (a.get("fixes") or []) if f.get("verified")),
+                    "pr_url": a.get("pr_url"),
+                }
+                for a in recent
+            ]
+        }
+    except Exception as e:
+        logger.error(f"Failed to fetch stats for org {org_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@api_router.post("/v1/orgs")
+async def create_org(body: dict):
+    """Create org, generate unique orgID, store in postgres."""
+    name = body.get("name")
+    if not name:
+        raise HTTPException(status_code=400, detail="name is required")
+    
+    org_id = str(uuid.uuid4())
+    org_doc = {
+        "id": org_id,
+        "name": name,
+        "created_at": utc_now(),
+    }
+    await db.organizations.insert_one(org_doc)
+    
+    return {"org_id": org_id, "name": name, "created_at": org_doc["created_at"]}
+
+
+@api_router.get("/v1/orgs/{org_id}/token")
+async def get_org_token(org_id: str):
+    """Issue CLI session token for org."""
+    org = await db.organizations.find_one({"id": org_id}, {"_id": 0})
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    
+    # Generate a long-lived token for CLI
+    token = create_access_token(data={"sub": org_id, "type": "cli"}, expires_delta=timedelta(days=365))
+    
+    return {"org_id": org_id, "token": token, "expires_in_days": 365}
 
 
 app.include_router(api_router)

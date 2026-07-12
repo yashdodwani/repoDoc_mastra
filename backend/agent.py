@@ -1,3 +1,12 @@
+"""Main OODA loop agent for RepoDoc.
+
+Observe → Decide → Act → Verify → Create PR
+
+Now with:
+- Qdrant RAG: search_fix_memory in Decide step for context-aware fixes
+- Enkrypt AI gate: validate fixes between Act and Verify
+- Fix Memory: store successful fixes after PR merge/verify
+"""
 import asyncio
 import os
 import re
@@ -6,9 +15,11 @@ import shutil
 import sys
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, List, Dict, Any
 
 from llm import LlmChat, UserMessage
+from qdrant_service import search_fix_memory, store_fix, search_codebase
+from enkrypt_service import validate
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +126,6 @@ async def run_cmd(cmd: list, cwd: str, timeout: int = 60) -> tuple:
 def parse_pytest_output(output: str, repo_dir: str) -> list:
     """Parse pytest output and extract failing tests"""
     bugs = []
-    # Pattern: FAILED path/to/test.py::test_name - error message
     failed_pattern = re.compile(r"FAILED\s+([\w/\\.]+)::([\w\[\]]+)\s*[-–]?\s*(.*)", re.MULTILINE)
     
     for match in failed_pattern.finditer(output):
@@ -123,7 +133,6 @@ def parse_pytest_output(output: str, repo_dir: str) -> list:
         test_name = match.group(2)
         error_msg = match.group(3).strip()
         
-        # Extract stacktrace for this test
         stacktrace = extract_stacktrace_for_test(output, test_name)
         
         bugs.append({
@@ -137,7 +146,6 @@ def parse_pytest_output(output: str, repo_dir: str) -> list:
             "test_name": test_name,
         })
     
-    # Also look for ERROR lines
     error_pattern = re.compile(r"ERROR\s+([\w/\\.]+)::([\w\[\]]+)", re.MULTILINE)
     for match in error_pattern.finditer(output):
         file_path = match.group(1)
@@ -204,8 +212,11 @@ def parse_flake8_output(output: str) -> list:
     return bugs
 
 
-async def generate_fix_with_llm(bug: dict, repo_dir: str, llm_key: str) -> Optional[dict]:
-    """Use Gemini to generate a minimal code fix for the bug"""
+async def generate_fix_with_llm(bug: dict, repo_dir: str, llm_key: str, org_id: str = None, rag_context: str = "") -> Optional[dict]:
+    """Use Featherless AI to generate a minimal code fix for the bug.
+    
+    Includes RAG context from fix_memory and codebase_embeddings for better accuracy.
+    """
     file_path = bug.get("file", "")
     if not file_path:
         return None
@@ -231,7 +242,6 @@ async def generate_fix_with_llm(bug: dict, repo_dir: str, llm_key: str) -> Optio
     
     # Truncate file if too large
     if len(file_content) > 4000:
-        # Try to find the relevant section
         line_num = bug.get("line") or 1
         lines = file_content.split('\n')
         start = max(0, line_num - 20)
@@ -253,6 +263,8 @@ Required output format:
   "explanation": "one sentence explaining the fix"
 }"""
 
+    rag_section = f"\n\nRelevant context from past fixes:\n{rag_context}" if rag_context else ""
+    
     prompt = f"""Bug report:
 Type: {bug.get('type', 'unknown')}
 File: {file_path}
@@ -261,7 +273,7 @@ Description: {bug.get('description', '')}
 Stacktrace: {bug.get('stacktrace', '')[:500]}
 
 File content:
-{file_content}
+{file_content}{rag_section}
 
 Generate a minimal fix. Return only valid JSON."""
 
@@ -270,13 +282,12 @@ Generate a minimal fix. Return only valid JSON."""
             api_key=llm_key,
             session_id=f"fix-{bug.get('id', 'x')}",
             system_message=system_msg,
-        ).with_model("gemini", "gemini-3-flash-preview")
+        ).with_model("featherless", "deepseek-ai/DeepSeek-V4-Flash")
         
         response = await chat.send_message(UserMessage(text=prompt))
         
         # Parse JSON from response
         response_text = response.strip()
-        # Remove markdown code blocks if present
         response_text = re.sub(r'```(?:json)?\n?', '', response_text).strip()
         response_text = response_text.rstrip('`').strip()
         
@@ -318,7 +329,6 @@ def apply_fix(fix: dict, repo_dir: str) -> bool:
             content = f.read()
         
         if original_code not in content:
-            # Try with normalized whitespace
             logger.warning(f"Exact match not found for fix in {file_path}")
             return False
         
@@ -367,12 +377,14 @@ async def run_analysis_task(analysis_id: str, repo_url: str, db, llm_key: str,
                             telegram_svc=None, github_svc=None, telegram_chat_id: Optional[str] = None,
                             target_branch: Optional[str] = None,
                             seed_bugs: Optional[list] = None,
-                            watch_event_id: Optional[str] = None):
+                            watch_event_id: Optional[str] = None,
+                            org_id: Optional[str] = None):
     """Main agentic loop: observe → decide → act → verify → create_pr.
 
     target_branch: when set, clone that branch and target the fix PR back at it.
     seed_bugs: pre-detected bugs (e.g., guardrail violations); when present, skip pytest/flake8.
     watch_event_id: when set, link the resulting analysis back to a WatchEvent.
+    org_id: organization ID for Qdrant RAG and Enkrypt AI validation.
     """
     repo_dir = f"/tmp/repodoc/{analysis_id}"
 
@@ -434,6 +446,22 @@ async def run_analysis_task(analysis_id: str, repo_url: str, db, llm_key: str,
         strategy_msg = f"Strategy: {strategy.get('test_cmd', 'none')} tests + {strategy.get('lint_cmd', 'none')} lint"
         await update_step("decide", "completed", strategy_msg)
         await add_log(strategy_msg)
+
+        # ── RAG: Search fix memory for similar past bugs ──
+        rag_context = ""
+        if org_id and (seed_bugs or True):  # Also search for test/lint bugs
+            # Build context from first few bugs
+            all_bugs = seed_bugs or []
+            if not all_bugs:
+                # We'll search after Act step when we have bugs
+                pass
+            else:
+                for bug in all_bugs[:2]:
+                    bug_context = f"{bug.get('description', '')} {bug.get('stacktrace', '')[:200]}"
+                    past_fixes = await search_fix_memory(bug_context, org_id, top_k=2)
+                    if past_fixes:
+                        rag_context += "\n".join([f"- {pf['explanation']}: {pf['fix_code'][:200]}" for pf in past_fixes])
+                        rag_context += "\n"
 
         # ── STEP 3: ACT ──────────────────────────────────────────────────────
         await update_step("act", "active", "Running tests and lint...")
@@ -502,14 +530,23 @@ async def run_analysis_task(analysis_id: str, repo_url: str, db, llm_key: str,
                 await telegram_svc.send_message(telegram_chat_id, f"Analysis complete for {full_name}\nNo bugs found!")
             return
 
-        # ── STEP 4: VERIFY ───────────────────────────────────────────────────
+        # ── RAG: Search fix memory for the bugs we found ──
+        if org_id:
+            for bug in bugs[:3]:
+                bug_context = f"{bug.get('description', '')} {bug.get('stacktrace', '')[:200]}"
+                past_fixes = await search_fix_memory(bug_context, org_id, top_k=2)
+                if past_fixes:
+                    rag_context += f"\nBug: {bug.get('description', '')[:100]}\n"
+                    rag_context += "\n".join([f"  Past fix: {pf['explanation']} - {pf['fix_code'][:150]}" for pf in past_fixes])
+
+        # ── STEP 4: VERIFY (with Enkrypt AI gate) ──────────────────────────────
         await update_step("verify", "active", "Generating and verifying fixes...")
         fixes = []
 
         for i, bug in enumerate(bugs[:3]):
             await add_log(f"Generating fix {i+1}/{min(len(bugs), 3)}: {bug['description'][:70]}...")
 
-            fix = await generate_fix_with_llm(bug, repo_dir, llm_key)
+            fix = await generate_fix_with_llm(bug, repo_dir, llm_key, org_id, rag_context)
             if not fix:
                 await add_log(f"Could not generate fix for: {bug['description'][:60]}", "warning")
                 continue
@@ -520,15 +557,47 @@ async def run_analysis_task(analysis_id: str, repo_url: str, db, llm_key: str,
                 fixes.append(fix)
                 continue
 
-            # Verify fix
+            # ── Enkrypt AI Safety Gate ──
+            if org_id and fix.get("diff"):
+                validation = await validate(fix["diff"], org_id)
+                if not validation["safe"]:
+                    # Revert the fix since it failed safety gate
+                    with open(os.path.join(repo_dir, fix["file"]), 'r') as f:
+                        content = f.read()
+                    content = content.replace(fix["fixed_code"], fix["original_code"], 1)
+                    with open(os.path.join(repo_dir, fix["file"]), 'w') as f:
+                        f.write(content)
+                    
+                    violation_msg = "; ".join([v["message"] for v in validation["violations"][:3]])
+                    await add_log(f"Fix blocked by Enkrypt AI: {violation_msg}", "error")
+                    fix["verified"] = False
+                    fix["blocked_by"] = "enkrypt_ai"
+                    fix["violations"] = validation["violations"]
+                    fixes.append(fix)
+                    continue
+
+            # Verify fix passes tests
             if bug.get("type") == "failing_test":
                 verified = await verify_fix_for_test(bug, repo_dir, strategy)
                 if not verified:
                     # Retry once with fresh generation
                     await add_log(f"Fix did not pass verification, retrying...")
-                    fix2 = await generate_fix_with_llm(bug, repo_dir, llm_key)
+                    fix2 = await generate_fix_with_llm(bug, repo_dir, llm_key, org_id, rag_context)
                     if fix2:
                         apply_fix(fix2, repo_dir)
+                        
+                        # Enkrypt AI check on retry
+                        if org_id and fix2.get("diff"):
+                            validation = await validate(fix2["diff"], org_id)
+                            if not validation["safe"]:
+                                violation_msg = "; ".join([v["message"] for v in validation["violations"][:3]])
+                                await add_log(f"Retry fix blocked by Enkrypt AI: {violation_msg}", "error")
+                                fix2["verified"] = False
+                                fix2["blocked_by"] = "enkrypt_ai"
+                                fix2["violations"] = validation["violations"]
+                                fixes.append(fix2)
+                                continue
+                        
                         verified2 = await verify_fix_for_test(bug, repo_dir, strategy)
                         if verified2:
                             fix2["verified"] = True
@@ -552,6 +621,19 @@ async def run_analysis_task(analysis_id: str, repo_url: str, db, llm_key: str,
         verified_count = sum(1 for f in fixes if f.get("verified"))
         await update_step("verify", "completed", f"{verified_count}/{len(fixes)} fix(es) verified")
         await add_log(f"Verification complete: {verified_count} verified fixes")
+
+        # ── Store successful fixes in fix_memory ──
+        if org_id and verified_count > 0:
+            for fix in fixes:
+                if fix.get("verified"):
+                    bug = next((b for b in bugs if b.get("id") == fix.get("bug_id")), {})
+                    bug_context = f"{bug.get('description', '')} {bug.get('stacktrace', '')[:300]}"
+                    await store_fix(
+                        bug_context=bug_context,
+                        fix_code=fix.get("fixed_code", ""),
+                        org_id=org_id,
+                        explanation=fix.get("explanation", ""),
+                    )
 
         # ── STEP 5: CREATE PR ─────────────────────────────────────────────────
         pr_url = None

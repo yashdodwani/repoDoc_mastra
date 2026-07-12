@@ -240,6 +240,7 @@ class WatcherService:
                 telegram_chat_id=chat_id or None,
                 target_branch=branch,
                 triggered_by="watcher",
+                user_id=user_id,
             )
             doc = analysis.model_dump()
             await db.analyses.insert_one(doc)

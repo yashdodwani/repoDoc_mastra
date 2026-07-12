@@ -53,6 +53,8 @@ jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 librt==0.8.1
 litellm==1.80.0
+qdrant-client==1.13.0
+openai==1.99.9
 markdown-it-py==4.0.0
 MarkupSafe==3.0.3
 mccabe==0.7.0
